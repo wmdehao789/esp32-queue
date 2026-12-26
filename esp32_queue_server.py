@@ -24,13 +24,6 @@ from urllib.parse import parse_qs, urlparse
 
 PORT = int(os.environ.get("PORT", "8080"))
 DB_PATH = os.environ.get("DB_PATH", "/opt/esp32-queue/queue.db")
-# Relay queues that must stay served by the legacy server (avoids Aliyun DuckDNS domain block for clients).
-# Huawei phone helper keeps polling http://121.41.61.196 by direct IP; clients call this Altare HTTPS URL.
-OLD_SERVER_URL = os.environ.get("OLD_SERVER_URL", "http://121.41.61.196").rstrip("/")
-PROXY_PLATFORMS = set(
-    (os.environ.get("PROXY_PLATFORMS", "a11y_cmd_hw")).split()
-)
-PROXY_PLATFORMS = {p.strip() for p in PROXY_PLATFORMS if p.strip()}
 
 
 def load_key():
@@ -212,39 +205,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
-    def _proxy_old(self, method, subpath, query_str="", payload=None):
-        import urllib.error
-        import urllib.request
-        url = OLD_SERVER_URL + subpath + (("?" + query_str) if query_str else "")
-        data = None
-        if payload is not None:
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=data, method=method, headers={
-            "X-Boss-Key": BOSS_KEY,
-            "User-Agent": "CaicaiRelay/1.0",
-            "Content-Type": "application/json; charset=utf-8",
-            "Connection": "close",
-        })
-        try:
-            with urllib.request.urlopen(req, timeout=12) as r:
-                self._send_raw(r.status, r.read())
-        except urllib.error.HTTPError as e:
-            self._send_raw(e.code, e.read())
-        except Exception as e:
-            self._send(502, {"ok": False, "error": "relay to old server failed: " + str(e)})
-
-    def _send_raw(self, code, raw):
-        try:
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
-
     def do_GET(self):
         u = urlparse(self.path)
         path = u.path.rstrip("/")
@@ -255,14 +215,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, {"ok": False, "error": "unauthorized"})
         if path in ("/api/boss/promo/queue", "/api/boss/promo/queue/status"):
             d = {k: v[0] for k, v in qs.items()}
-            plat = str(d.get("platform", "")).strip()
-            tid = str(d.get("id", "")).strip()
-            if plat in PROXY_PLATFORMS:
-                return self._proxy_old("GET", "/api/boss/promo/queue", u.query)
-            r = query(d)
-            if tid and r.get("count", 0) == 0:
-                return self._proxy_old("GET", "/api/boss/promo/queue", u.query)
-            return self._send(200, r)
+            return self._send(200, query(d))
         return self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
@@ -272,26 +225,18 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized(qs):
             return self._send(401, {"ok": False, "error": "unauthorized"})
         d = self._body()
-        plat = str(d.get("platform", "")).strip()
         if path == "/api/boss/promo/queue":
-            if plat in PROXY_PLATFORMS:
-                return self._proxy_old("POST", "/api/boss/promo/queue", payload=d)
             if not d.get("body") and not d.get("title"):
                 return self._send(400, {"ok": False, "error": "empty task"})
             t = insert_task(d)
             return self._send(200, {"ok": True, "task": t, "tasks": [t], "count": 1})
         if path == "/api/boss/promo/queue/status":
             t = update_task(d)
-            if t:
-                return self._send(200, {"ok": True, "task": t})
-            return self._proxy_old("POST", "/api/boss/promo/queue/status", payload=d)
+            if not t:
+                return self._send(404, {"ok": False, "error": "task not found"})
+            return self._send(200, {"ok": True, "task": t})
         if path == "/api/boss/promo/queue/query":
-            if plat in PROXY_PLATFORMS:
-                return self._proxy_old("POST", "/api/boss/promo/queue/query", payload=d)
-            r = query(d)
-            if str(d.get("id", "")).strip() and r.get("count", 0) == 0:
-                return self._proxy_old("POST", "/api/boss/promo/queue/query", payload=d)
-            return self._send(200, r)
+            return self._send(200, query(d))
         return self._send(404, {"ok": False, "error": "not found"})
 
     def do_OPTIONS(self):
