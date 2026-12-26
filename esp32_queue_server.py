@@ -120,6 +120,24 @@ def update_task(d):
             con.close()
 
 
+# Board firmware hardcodes platform=esp32_cmd in its poll URL.
+# Alias map lets the Huawei board consume the dedicated huawei_cmd queue without reflashing,
+# while huawei_cmd is never returned to other platform polls (e.g. OPPO a11y_cmd).
+def load_platform_aliases():
+    raw = os.environ.get("PLATFORM_ALIASES", "").strip()
+    if raw:
+        try:
+            m = json.loads(raw)
+            if isinstance(m, dict):
+                return {str(k): [str(x) for x in v] for k, v in m.items() if isinstance(v, list)}
+        except Exception:
+            pass
+    return {"esp32_cmd": ["esp32_cmd", "huawei_cmd"]}
+
+
+PLATFORM_ALIASES = load_platform_aliases()
+
+
 def query(d):
     limit = int(d.get("limit", 100) or 100)
     limit = max(1, min(500, limit))
@@ -128,11 +146,19 @@ def query(d):
         tasks = select_tasks("id=?", (tid,), 1)
         return {"ok": True, "count": len(tasks), "tasks": tasks, "task": tasks[0] if tasks else None}
     cond, args = [], []
-    for k in ("status", "platform"):
-        v = str(d.get(k, "")).strip()
-        if v:
-            cond.append(k + "=?")
-            args.append(v)
+    st = str(d.get("status", "")).strip()
+    if st:
+        cond.append("status=?")
+        args.append(st)
+    plat = str(d.get("platform", "")).strip()
+    if plat:
+        plats = PLATFORM_ALIASES.get(plat, [plat])
+        cond.append("platform IN (%s)" % ",".join("?" * len(plats)))
+        args.extend(plats)
+    tags = str(d.get("tags", "")).strip()
+    if tags:
+        cond.append("tags=?")
+        args.append(tags)
     tasks = select_tasks(" AND ".join(cond), args, limit)
     return {"ok": True, "count": len(tasks), "tasks": tasks,
             "task": tasks[0] if len(tasks) == 1 else None}
