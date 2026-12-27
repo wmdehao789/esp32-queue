@@ -7,6 +7,8 @@ API:
   POST /api/boss/promo/queue/query    query {id} or {status,platform,limit}
   GET  /api/boss/promo/queue          query via ?id= / ?status=&platform=&limit=
   GET  /api/boss/promo/queue/status   alias for ?id=
+  POST /api/boss/wx/event             record {sender,time} only (no message body)
+  GET  /api/boss/wx/event?since=<id>  poll {ok,has_new,count,last_id,events:[{id,sender,time}]}
   GET  /healthz                       liveness
 
 Auth: X-Boss-Key (or X-Promo-Key / X-Access-Key / ?key=) == BOSS_KEY env.
@@ -54,6 +56,9 @@ def db():
         created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '', note_id TEXT DEFAULT '')""")
     con.execute("CREATE INDEX IF NOT EXISTS idx_pq_stat_plat ON promo_queue(status, platform, created_at)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_pq_created ON promo_queue(created_at)")
+    con.execute("""CREATE TABLE IF NOT EXISTS wx_notify_event (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sender TEXT DEFAULT '', event_time TEXT DEFAULT '', created_at TEXT DEFAULT '')""")
     con.commit()
     return con
 
@@ -118,6 +123,38 @@ def update_task(d):
             return row_dict(r) if r else None
         finally:
             con.close()
+
+
+# WeChat notification event: sender + timestamp only, never message body.
+def insert_wx_event(d):
+    sender = str(d.get("sender", "")).strip().replace("\r", " ").replace("\n", " ")[:80]
+    if not sender:
+        return None
+    t = str(d.get("time", "")).strip()[:32] or str(int(time.time() * 1000))
+    with LOCK:
+        con = db()
+        try:
+            cur = con.execute("INSERT INTO wx_notify_event (sender, event_time, created_at) VALUES (?,?,?)",
+                              (sender, t, now()))
+            con.commit()
+            return {"ok": True, "id": int(cur.lastrowid), "time": t}
+        finally:
+            con.close()
+
+
+def wx_events(since=0, limit=50):
+    limit = max(1, min(200, int(limit)))
+    with LOCK:
+        con = db()
+        try:
+            rows = con.execute(
+                "SELECT id, sender, event_time FROM wx_notify_event "
+                "WHERE id > ? ORDER BY id ASC LIMIT ?", (since, limit)).fetchall()
+        finally:
+            con.close()
+    evs = [{"id": int(r["id"]), "sender": r["sender"], "time": r["event_time"]} for r in rows]
+    return {"ok": True, "has_new": bool(evs), "count": len(evs),
+            "last_id": evs[-1]["id"] if evs else since, "events": evs}
 
 
 # Board firmware hardcodes platform=esp32_cmd in its poll URL.
@@ -213,6 +250,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "time": now()})
         if not self._authorized(qs):
             return self._send(401, {"ok": False, "error": "unauthorized"})
+        if path == "/api/boss/wx/event":
+            try:
+                since = int(qs.get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            try:
+                limit = int(qs.get("limit", ["50"])[0])
+            except ValueError:
+                limit = 50
+            return self._send(200, wx_events(since, limit))
         if path in ("/api/boss/promo/queue", "/api/boss/promo/queue/status"):
             d = {k: v[0] for k, v in qs.items()}
             return self._send(200, query(d))
@@ -225,6 +272,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized(qs):
             return self._send(401, {"ok": False, "error": "unauthorized"})
         d = self._body()
+        if path == "/api/boss/wx/event":
+            ev = insert_wx_event(d)
+            if not ev:
+                return self._send(400, {"ok": False, "error": "empty sender"})
+            return self._send(200, ev)
         if path == "/api/boss/promo/queue":
             if not d.get("body") and not d.get("title"):
                 return self._send(400, {"ok": False, "error": "empty task"})
