@@ -13,6 +13,10 @@ API:
 
 Auth: X-Boss-Key (or X-Promo-Key / X-Access-Key / ?key=) == BOSS_KEY env.
 Key is read from env BOSS_KEY or file BOSS_KEY_FILE; never hardcoded.
+Fails closed: without BOSS_KEY the service refuses to start, unless
+ALLOW_INSECURE_NO_AUTH=1 is set explicitly (local testing only).
+Enqueue platform must be in ALLOWED_PLATFORMS (comma-separated env,
+default "esp32_cmd,huawei_cmd,a11y_cmd_hw"); anything else is rejected.
 """
 import json
 import os
@@ -39,6 +43,17 @@ def load_key():
 
 
 BOSS_KEY = load_key()
+ALLOW_INSECURE_NO_AUTH = os.environ.get("ALLOW_INSECURE_NO_AUTH", "").strip() == "1"
+
+
+def load_allowed_platforms():
+    raw = os.environ.get("ALLOWED_PLATFORMS", "").strip()
+    if raw:
+        return {p.strip() for p in raw.split(",") if p.strip()}
+    return {"esp32_cmd", "huawei_cmd", "a11y_cmd_hw"}
+
+
+ALLOWED_PLATFORMS = load_allowed_platforms()
 LOCK = threading.RLock()
 
 COLS = ("id", "platform", "image_url", "title", "body", "tags",
@@ -86,6 +101,9 @@ def select_tasks(cond, args, limit=100):
 
 
 def insert_task(d):
+    platform = str(d.get("platform", "esp32_cmd") or "esp32_cmd").strip()
+    if platform not in ALLOWED_PLATFORMS:
+        raise ValueError("platform not allowed: %s" % platform)
     tid = "pq_" + uuid.uuid4().hex[:12]
     ts = now()
     with LOCK:
@@ -94,7 +112,7 @@ def insert_task(d):
             con.execute("""INSERT INTO promo_queue
                 (id, platform, image_url, title, body, tags, status, note, created_at, updated_at, note_id)
                 VALUES (?,?,?,?,?,?,'pending','',?,?,'')""",
-                (tid, str(d.get("platform", "esp32_cmd")), str(d.get("image_url", "")),
+                (tid, platform, str(d.get("image_url", "")),
                  str(d.get("title", "")), str(d.get("body", "")), str(d.get("tags", "")),
                  ts, ts))
             con.commit()
@@ -189,9 +207,12 @@ def query(d):
         args.append(st)
     plat = str(d.get("platform", "")).strip()
     if plat:
-        plats = PLATFORM_ALIASES.get(plat, [plat])
-        cond.append("platform IN (%s)" % ",".join("?" * len(plats)))
-        args.extend(plats)
+        plats = [p for p in PLATFORM_ALIASES.get(plat, [plat]) if p in ALLOWED_PLATFORMS]
+        if plats:
+            cond.append("platform IN (%s)" % ",".join("?" * len(plats)))
+            args.extend(plats)
+        else:
+            cond.append("1=0")
     tags = str(d.get("tags", "")).strip()
     if tags:
         cond.append("tags=?")
@@ -222,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authorized(self, qs):
         if not BOSS_KEY:
-            return True
+            return ALLOW_INSECURE_NO_AUTH
         hdr = (self.headers.get("X-Boss-Key") or self.headers.get("X-Promo-Key")
                or self.headers.get("X-Access-Key") or "")
         qk = qs.get("key", [""])[0]
@@ -280,7 +301,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/boss/promo/queue":
             if not d.get("body") and not d.get("title"):
                 return self._send(400, {"ok": False, "error": "empty task"})
-            t = insert_task(d)
+            try:
+                t = insert_task(d)
+            except ValueError as e:
+                return self._send(400, {"ok": False, "error": str(e)})
             return self._send(200, {"ok": True, "task": t, "tasks": [t], "count": 1})
         if path == "/api/boss/promo/queue/status":
             t = update_task(d)
@@ -307,6 +331,10 @@ class CakeHTTPServer(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    if not BOSS_KEY and not ALLOW_INSECURE_NO_AUTH:
+        raise SystemExit(
+            "refusing to start: BOSS_KEY/BOSS_KEY_FILE not configured "
+            "(set ALLOW_INSECURE_NO_AUTH=1 only for local testing)")
     db()
     srv = CakeHTTPServer(("0.0.0.0", PORT), Handler)
     print("esp32 queue listening on 0.0.0.0:%d db=%s auth=%s" %
