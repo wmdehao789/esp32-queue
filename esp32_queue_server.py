@@ -16,7 +16,7 @@ Key is read from env BOSS_KEY or file BOSS_KEY_FILE; never hardcoded.
 Fails closed: without BOSS_KEY the service refuses to start, unless
 ALLOW_INSECURE_NO_AUTH=1 is set explicitly (local testing only).
 Enqueue platform must be in ALLOWED_PLATFORMS (comma-separated env,
-default "esp32_cmd,huawei_cmd,a11y_cmd_hw"); anything else is rejected.
+default "esp32_cmd,huawei_cmd,a11y_cmd_hw,a11y_shot_hw"); anything else is rejected.
 """
 import json
 import os
@@ -50,7 +50,7 @@ def load_allowed_platforms():
     raw = os.environ.get("ALLOWED_PLATFORMS", "").strip()
     if raw:
         return {p.strip() for p in raw.split(",") if p.strip()}
-    return {"esp32_cmd", "huawei_cmd", "a11y_cmd_hw"}
+    return {"esp32_cmd", "huawei_cmd", "a11y_cmd_hw", "a11y_shot_hw"}
 
 
 ALLOWED_PLATFORMS = load_allowed_platforms()
