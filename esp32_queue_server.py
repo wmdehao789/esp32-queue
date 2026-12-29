@@ -5,10 +5,11 @@ API:
   POST /api/boss/promo/queue          enqueue {platform,title,body,image_url,tags}
   POST /api/boss/promo/queue/status   board status update {id,status,note,note_id}
   POST /api/boss/promo/queue/query    query {id} or {status,platform,limit}
-  GET  /api/boss/promo/queue          query via ?id= / ?status=&platform=&limit=
+  GET  /api/boss/promo/queue          query via ?id= / ?status=&platform=&limit=&wait=<sec>
+                                      wait>0 enables long-poll (up to 20s), returns at once on new task
   GET  /api/boss/promo/queue/status   alias for ?id=
-  POST /api/boss/wx/event             record {sender,time} only (no message body)
-  GET  /api/boss/wx/event?since=<id>  poll {ok,has_new,count,last_id,events:[{id,sender,time}]}
+  POST /api/boss/wx/event             record {sender,time,body}
+  GET  /api/boss/wx/event?since=<id>  poll {ok,has_new,count,last_id,events:[{id,sender,time,body}]}
   GET  /healthz                       liveness
 
 Auth: X-Boss-Key (or X-Promo-Key / X-Access-Key / ?key=) == BOSS_KEY env.
@@ -55,6 +56,7 @@ def load_allowed_platforms():
 
 ALLOWED_PLATFORMS = load_allowed_platforms()
 LOCK = threading.RLock()
+TASK_SIGNAL = threading.Condition()
 
 COLS = ("id", "platform", "image_url", "title", "body", "tags",
         "status", "note", "created_at", "updated_at", "note_id")
@@ -73,7 +75,11 @@ def db():
     con.execute("CREATE INDEX IF NOT EXISTS idx_pq_created ON promo_queue(created_at)")
     con.execute("""CREATE TABLE IF NOT EXISTS wx_notify_event (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        sender TEXT DEFAULT '', event_time TEXT DEFAULT '', created_at TEXT DEFAULT '')""")
+        sender TEXT DEFAULT '', event_time TEXT DEFAULT '', created_at TEXT DEFAULT '',
+        body TEXT DEFAULT '')""")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(wx_notify_event)")}
+    if "body" not in cols:
+        con.execute("ALTER TABLE wx_notify_event ADD COLUMN body TEXT DEFAULT ''")
     con.commit()
     return con
 
@@ -117,9 +123,11 @@ def insert_task(d):
                  ts, ts))
             con.commit()
             r = con.execute("SELECT * FROM promo_queue WHERE id=?", (tid,)).fetchone()
-            return row_dict(r)
         finally:
             con.close()
+    with TASK_SIGNAL:
+        TASK_SIGNAL.notify_all()
+    return row_dict(r)
 
 
 def update_task(d):
@@ -143,19 +151,25 @@ def update_task(d):
             con.close()
 
 
-# WeChat notification event: sender + timestamp only, never message body.
+# WeChat notification event: sender + timestamp + message body.
+def _clean(s, limit):
+    return str(s or "").replace("\r", " ").replace("\n", " ").strip()[:limit]
+
+
 def insert_wx_event(d):
-    sender = str(d.get("sender", "")).strip().replace("\r", " ").replace("\n", " ")[:80]
+    sender = _clean(d.get("sender", ""), 80)
     if not sender:
         return None
-    t = str(d.get("time", "")).strip()[:32] or str(int(time.time() * 1000))
+    body = _clean(d.get("body", d.get("text", "")), 1000)
+    t = _clean(d.get("time", ""), 32) or str(int(time.time() * 1000))
     with LOCK:
         con = db()
         try:
-            cur = con.execute("INSERT INTO wx_notify_event (sender, event_time, created_at) VALUES (?,?,?)",
-                              (sender, t, now()))
+            cur = con.execute(
+                "INSERT INTO wx_notify_event (sender, event_time, created_at, body) VALUES (?,?,?,?)",
+                (sender, t, now(), body))
             con.commit()
-            return {"ok": True, "id": int(cur.lastrowid), "time": t}
+            return {"ok": True, "id": int(cur.lastrowid), "time": t, "body": body}
         finally:
             con.close()
 
@@ -166,11 +180,12 @@ def wx_events(since=0, limit=50):
         con = db()
         try:
             rows = con.execute(
-                "SELECT id, sender, event_time FROM wx_notify_event "
+                "SELECT id, sender, event_time, body FROM wx_notify_event "
                 "WHERE id > ? ORDER BY id ASC LIMIT ?", (since, limit)).fetchall()
         finally:
             con.close()
-    evs = [{"id": int(r["id"]), "sender": r["sender"], "time": r["event_time"]} for r in rows]
+    evs = [{"id": int(r["id"]), "sender": r["sender"], "time": r["event_time"],
+            "body": (r["body"] if r["body"] is not None else "")} for r in rows]
     return {"ok": True, "has_new": bool(evs), "count": len(evs),
             "last_id": evs[-1]["id"] if evs else since, "events": evs}
 
@@ -220,6 +235,19 @@ def query(d):
     tasks = select_tasks(" AND ".join(cond), args, limit)
     return {"ok": True, "count": len(tasks), "tasks": tasks,
             "task": tasks[0] if len(tasks) == 1 else None}
+
+
+def query_wait(d, wait):
+    """Long-poll: hold up to wait seconds until a matching pending task appears."""
+    if wait <= 0 or d.get("id"):
+        return query(d)
+    end = time.time() + min(20.0, float(wait))
+    while True:
+        r = query(d)
+        if r["tasks"] or time.time() >= end:
+            return r
+        with TASK_SIGNAL:
+            TASK_SIGNAL.wait(0.25)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -283,7 +311,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, wx_events(since, limit))
         if path in ("/api/boss/promo/queue", "/api/boss/promo/queue/status"):
             d = {k: v[0] for k, v in qs.items()}
-            return self._send(200, query(d))
+            try:
+                wait = max(0, min(20, int(qs.get("wait", ["0"])[0] or 0)))
+            except ValueError:
+                wait = 0
+            return self._send(200, query_wait(d, wait))
         return self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
